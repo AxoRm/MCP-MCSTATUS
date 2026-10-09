@@ -252,3 +252,64 @@ class StructuredStatusBehaviorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _TokenKumaApiClient(MCStatusApiClient):
+    """Records what the Kuma requests carry; answers from canned payloads or fails with a given text."""
+
+    def __init__(self, *, token: str | None, nodes: dict[str, Any] | None = None, error: str | None = None) -> None:
+        super().__init__(base_url="https://example.invalid/api", kuma_api_base_url="https://kuma.invalid/api",
+                         kuma_status_token=token)
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.nodes = nodes if nodes is not None else _FakeKumaApiClient()._nodes_payload
+        self.error = error
+
+    def _request_json_with_base(self, *, base_url: str, source_name: str, path: str, params: dict[str, Any],
+                                timeout_ms: int | None = None) -> dict[str, Any]:
+        self.calls.append((base_url, path, dict(params)))
+        if self.error:
+            raise MCStatusApiError(self.error)
+        if path == "status-page/nodes":
+            return self.nodes
+        return _FakeKumaApiClient()._heartbeat_payload
+
+
+class KumaStatusTokenTests(unittest.TestCase):
+    TOKEN = "0123456789abcdef0123456789abcdef"
+
+    def test_the_status_page_token_goes_with_every_kuma_request_and_never_into_the_result(self) -> None:
+        client = _TokenKumaApiClient(token=self.TOKEN)
+        result = client.check_node_status("x21", timeout_ms=4000)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["node_name"], "x21.oinserver.xyz")
+        self.assertEqual([(path, params) for _, path, params in client.calls], [
+            ("status-page/nodes", {"token": self.TOKEN}), ("status-page/heartbeat/nodes", {"token": self.TOKEN})])
+        self.assertNotIn(self.TOKEN, repr(result))
+
+    def test_without_a_token_no_parameter_is_sent(self) -> None:
+        client = _TokenKumaApiClient(token=None)
+        client.check_node_status("fra9", timeout_ms=4000)
+        self.assertEqual([params for _, _, params in client.calls], [{}, {}])
+
+    def test_an_empty_node_list_is_inconclusive_not_an_unknown_node(self) -> None:
+        client = _TokenKumaApiClient(token=None, nodes={"publicGroupList": [{"name": "Nodes", "monitorList": []}]})
+        result = client.check_node_status("x21", timeout_ms=4000)
+        self.assertEqual((result["ok"], result["status"], result["error_code"], result["observation_conclusive"]),
+                         (False, "unavailable", "kuma_empty_node_list", False))
+
+    def test_an_error_that_echoes_the_token_is_masked(self) -> None:
+        client = _TokenKumaApiClient(token=self.TOKEN, error=f"Kuma status API returned HTTP 403: bad token {self.TOKEN}")
+        result = client.check_node_status("x21", timeout_ms=4000)
+        self.assertEqual(result["error_code"], "kuma_unavailable")
+        self.assertNotIn(self.TOKEN, repr(result))
+        self.assertIn("***", result["detail"])
+
+    def test_the_environment_configures_the_new_status_host_and_the_token(self) -> None:
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"KUMA_STATUS_TOKEN": self.TOKEN}, clear=False):
+            os.environ.pop("KUMA_API_BASE_URL", None)
+            client = MCStatusApiClient.from_environment()
+        self.assertEqual(client.kuma_api_base_url, "https://hosting-minecraft.live/api")
+        self.assertEqual(client.kuma_status_token, self.TOKEN)

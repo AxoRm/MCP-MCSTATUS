@@ -25,7 +25,8 @@ except ImportError:  # pragma: no cover - handled at runtime
     maxminddb = None
 
 DEFAULT_API_BASE_URL = "https://mcstatus.xyz/api"
-DEFAULT_KUMA_API_BASE_URL = "http://status.dsts.cloud:3001/api"
+# The reworked Kuma of the hosting (2026-10-09): without the status page token it lists no nodes.
+DEFAULT_KUMA_API_BASE_URL = "https://hosting-minecraft.live/api"
 SIMPLE_VOICE_CHAT_DEFAULT_PORT = 24454
 SIMPLE_VOICE_CHAT_PING_CHECK_ID = uuid.UUID("58bc9ae9-c7a8-45e4-a11c-efbb67199425")
 SIMPLE_VOICE_CHAT_PING_PAYLOAD_LENGTH = 24
@@ -99,9 +100,12 @@ class MCStatusApiClient:
         bgptools_user_agent: str | None = None,
         bgptools_whois_host: str = DEFAULT_BGPTOOLS_WHOIS_HOST,
         bgptools_whois_port: int = DEFAULT_BGPTOOLS_WHOIS_PORT,
+        kuma_status_token: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.kuma_api_base_url = kuma_api_base_url.rstrip("/")
+        # Sent as the ``token`` query parameter of the status page; a secret, never put into results or errors.
+        self.kuma_status_token = (kuma_status_token or "").strip()
         self.default_timeout_ms = self.validate_timeout_ms(default_timeout_ms)
         self.maxmind_db_path = Path(maxmind_db_path).expanduser()
         self.maxmind_license_key = (maxmind_license_key or "").strip()
@@ -121,7 +125,8 @@ class MCStatusApiClient:
     @classmethod
     def from_environment(cls) -> MCStatusApiClient:
         base_url = os.getenv("MCSTATUS_API_BASE_URL", DEFAULT_API_BASE_URL)
-        kuma_api_base_url = os.getenv("KUMA_API_BASE_URL", DEFAULT_KUMA_API_BASE_URL)
+        kuma_api_base_url = os.getenv("KUMA_API_BASE_URL") or DEFAULT_KUMA_API_BASE_URL
+        kuma_status_token = os.getenv("KUMA_STATUS_TOKEN")
         timeout_raw = os.getenv("MCSTATUS_TIMEOUT_MS", str(DEFAULT_TIMEOUT_MS))
         try:
             timeout_ms = int(timeout_raw)
@@ -163,6 +168,7 @@ class MCStatusApiClient:
             bgptools_user_agent=bgptools_user_agent,
             bgptools_whois_host=bgptools_whois_host,
             bgptools_whois_port=bgptools_whois_port,
+            kuma_status_token=kuma_status_token,
         )
 
     @staticmethod
@@ -434,19 +440,22 @@ class MCStatusApiClient:
                 return cached[1], "cache_fresh", None
 
         try:
+            # Errors name the path only, so the token in the query never reaches a result.
             payload = self._request_json_with_base(
                 base_url=self.kuma_api_base_url,
                 source_name="Kuma status API",
                 path=path,
-                params={},
+                params={"token": self.kuma_status_token} if self.kuma_status_token else {},
                 timeout_ms=max(timeout_ms, 8_000),
             )
         except MCStatusApiError as exc:
+            # An error body could echo the request; the token never leaves this client.
+            message = str(exc).replace(self.kuma_status_token, "***") if self.kuma_status_token else str(exc)
             with self._kuma_cache_lock:
                 cached = self._kuma_cache.get(path)
             if cached and now - cached[0] <= stale_seconds:
-                return cached[1], "cache_stale", str(exc)
-            raise
+                return cached[1], "cache_stale", message
+            raise MCStatusApiError(message) from None
 
         with self._kuma_cache_lock:
             self._kuma_cache[path] = (now, payload)
@@ -890,6 +899,18 @@ class MCStatusApiClient:
                 "observation_conclusive": False,
                 "input_node_name": safe_node_name,
                 "error_code": "invalid_kuma_nodes_payload",
+            }
+        if not any(isinstance(group, dict) and group.get("monitorList") for group in groups):
+            # The status page hides its nodes without a valid token: that is not "this node does not exist".
+            return {
+                "ok": False,
+                "tool_execution": "completed",
+                "status": "unavailable",
+                "observation_conclusive": False,
+                "input_node_name": safe_node_name,
+                "error_code": "kuma_empty_node_list",
+                "detail": "The status page listed no nodes (its access token is missing or no longer valid).",
+                "source": nodes_source,
             }
 
         ranked_matches: list[dict[str, Any]] = []

@@ -204,7 +204,8 @@ Allowed `MCP_TRANSPORT` values: `stdio`, `sse`, `streamable-http`.
 
 - `MCP_TRANSPORT` - MCP transport (default: `stdio`)
 - `MCSTATUS_API_BASE_URL` - API base URL (default: `https://mcstatus.xyz/api`)
-- `KUMA_API_BASE_URL` - Kuma API base URL for `check_node_status` (default: `http://status.dsts.cloud:3001/api`)
+- `KUMA_API_BASE_URL` - Kuma API base URL for `check_node_status` (default: `https://hosting-minecraft.live/api`)
+- `KUMA_STATUS_TOKEN` - access token of the status page (sent as `?token=`; without it the page lists no nodes and the tool answers `kuma_empty_node_list`). A secret: keep it in the server `.env`, never in git.
 - `MCSTATUS_TIMEOUT_MS` - default timeout in milliseconds for tools (default: `4000`)
 - `MCP_HOST` - host for HTTP transports (`sse` and `streamable-http`, default: `127.0.0.1`)
 - `MCP_PORT` - port for HTTP transports (default: `8000`)

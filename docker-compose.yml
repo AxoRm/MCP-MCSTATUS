@@ -17,6 +17,8 @@ services:
       MCP_SSE_PATH: /sse
       MCSTATUS_API_BASE_URL: https://mcstatus.xyz/api
       MCSTATUS_TIMEOUT_MS: "4000"
+      KUMA_API_BASE_URL: ${KUMA_API_BASE_URL:-https://hosting-minecraft.live/api}
+      KUMA_STATUS_TOKEN: ${KUMA_STATUS_TOKEN:-}
       MAXMIND_LICENSE_KEY: ${MAXMIND_LICENSE_KEY:-}
       MAXMIND_DB_PATH: /app/data/GeoLite2-City.mmdb
       MAXMIND_EDITION_ID: GeoLite2-City
