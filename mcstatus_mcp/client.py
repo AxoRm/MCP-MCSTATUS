@@ -843,7 +843,7 @@ class MCStatusApiClient:
         heartbeat_entries = heartbeat_list.get(str(monitor_id))
         if not isinstance(heartbeat_entries, list) or not heartbeat_entries:
             return None
-        candidate = heartbeat_entries[0]
+        candidate = heartbeat_entries[-1]
         if isinstance(candidate, dict):
             return candidate
         return None
@@ -869,6 +869,40 @@ class MCStatusApiClient:
             "matched_by_case_insensitive_name": monitor["matched_by"] != "exact_name",
         }
 
+    @classmethod
+    def _incident_matches(cls, page: dict[str, Any], matches: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        count = page.get("monitorCount")
+        problems = page.get("problems")
+        monitors = {
+            str(m["id"]): m["name"]
+            for group in page["publicGroupList"] if isinstance(group, dict)
+            for m in (group.get("monitorList") or []) if isinstance(m, dict)
+            and type(m.get("id")) in (int, str) and isinstance(m.get("name"), str)
+        }
+        if (page.get("fullList") is not True or type(count) is not int or count < 1
+                or len(monitors) != count or not isinstance(problems, list)):
+            return None
+        active = {}
+        for problem in problems:
+            if not isinstance(problem, dict):
+                return None
+            key = str(problem.get("id"))
+            if key not in monitors or key in active or monitors[key] != problem.get("name"):
+                return None
+            active[key] = problem
+        results = []
+        for match in matches:
+            incident = active.get(str(match["id"]))
+            row = cls._build_kuma_status_match(match, {})
+            row.update(
+                status="down" if incident else "no_active_incident",
+                incident_reported=bool(incident),
+                incident_since=incident.get("since") if incident else None,
+                scope="current_incident_list",
+            )
+            results.append(row)
+        return results
+
     def check_node_status(self, node_name: str, timeout_ms: int | None = None) -> dict[str, Any]:
         safe_node_name = self.validate_node_name(node_name)
         safe_timeout_ms = self.default_timeout_ms if timeout_ms is None else self.validate_timeout_ms(timeout_ms)
@@ -878,7 +912,8 @@ class MCStatusApiClient:
             nodes_payload, nodes_source, nodes_warning = self._request_kuma_cached(
                 path="status-page/nodes",
                 timeout_ms=safe_timeout_ms,
-                fresh_seconds=300,
+                fresh_seconds=10,
+                stale_seconds=0,
             )
         except MCStatusApiError as exc:
             return {
@@ -958,35 +993,63 @@ class MCStatusApiClient:
             (match for match in ranked_matches if match["match_priority"] == best_match_priority),
             key=lambda match: (str(match["name"]).lower(), str(match["id"])),
         )
-        try:
-            heartbeat_payload, heartbeat_source, heartbeat_warning = self._request_kuma_cached(
-                path="status-page/heartbeat/nodes",
-                timeout_ms=safe_timeout_ms,
-                fresh_seconds=10,
-            )
-        except MCStatusApiError as exc:
+        source = {"nodes": nodes_source}
+        warning = nodes_warning
+        if nodes_source == "cache_stale":
             return {
-                "ok": False,
-                "tool_execution": "completed",
-                "status": "unavailable",
-                "observation_conclusive": False,
+                "ok": False, "status": "unavailable", "observation_conclusive": False,
+                "tool_execution": "completed", "error_code": "kuma_stale_catalog", "source": source,
                 "input_node_name": safe_node_name,
-                "error_code": "kuma_unavailable",
-                "detail": str(exc),
-                "source": nodes_source,
             }
-        heartbeat_list = heartbeat_payload.get("heartbeatList")
-        if not isinstance(heartbeat_list, dict):
-            return {
-                "ok": False,
-                "tool_execution": "completed",
-                "status": "unavailable",
-                "observation_conclusive": False,
-                "input_node_name": safe_node_name,
-                "error_code": "invalid_kuma_heartbeat_payload",
-            }
+        if "problems" in nodes_payload:
+            resolved_matches = self._incident_matches(nodes_payload, matches)
+            if not resolved_matches:
+                return {
+                    "ok": False, "status": "unavailable", "observation_conclusive": False,
+                    "tool_execution": "completed", "error_code": "incomplete_kuma_incidents",
+                    "input_node_name": safe_node_name, "source": source,
+                }
+            conclusive = True
+            if nodes_payload.get("maintenanceList") or nodes_payload.get("incidents"):
+                warning = "The status page also has notices. Verify their scope before concluding recovery."
+                conclusive = False
+            elif not resolved_matches[0]["incident_reported"]:
+                warning = "No current listed incident. This does not confirm service recovery or exclude a past failure."
+        else:
+            try:
+                heartbeat_payload, heartbeat_source, heartbeat_warning = self._request_kuma_cached(
+                    path="status-page/heartbeat/nodes",
+                    timeout_ms=safe_timeout_ms,
+                    fresh_seconds=10,
+                    stale_seconds=0,
+                )
+            except MCStatusApiError as exc:
+                return {
+                    "ok": False,
+                    "tool_execution": "completed",
+                    "status": "unavailable",
+                    "observation_conclusive": False,
+                    "input_node_name": safe_node_name,
+                    "error_code": "kuma_unavailable",
+                    "detail": str(exc),
+                    "source": nodes_source,
+                }
+            heartbeat_list = heartbeat_payload.get("heartbeatList")
+            if not isinstance(heartbeat_list, dict):
+                return {
+                    "ok": False,
+                    "tool_execution": "completed",
+                    "status": "unavailable",
+                    "observation_conclusive": False,
+                    "input_node_name": safe_node_name,
+                    "error_code": "invalid_kuma_heartbeat_payload",
+                }
 
-        resolved_matches = [self._build_kuma_status_match(monitor=match, heartbeat_list=heartbeat_list) for match in matches]
+            resolved_matches = [self._build_kuma_status_match(monitor=match, heartbeat_list=heartbeat_list) for match in matches]
+            source["heartbeats"] = heartbeat_source
+            warning = heartbeat_warning or nodes_warning
+            conclusive = (heartbeat_source != "cache_stale" and resolved_matches[0]["has_heartbeat"]
+                          and resolved_matches[0]["status_code"] in (0, 1))
 
         if len(resolved_matches) > 1:
             return {
@@ -999,9 +1062,9 @@ class MCStatusApiClient:
                 "matched_by_modes": sorted({match["matched_by"] for match in resolved_matches}),
                 "matches": resolved_matches,
                 "tool_execution": "completed",
-                "observation_conclusive": all(match["has_heartbeat"] for match in resolved_matches),
-                "source": {"nodes": nodes_source, "heartbeats": heartbeat_source},
-                "warning": heartbeat_warning or nodes_warning,
+                "observation_conclusive": False,
+                "source": source,
+                "warning": warning,
             }
 
         match = resolved_matches[0]
@@ -1011,9 +1074,9 @@ class MCStatusApiClient:
             "interpreted_query": self._serialize_alias_signature(query_signature),
             **match,
             "tool_execution": "completed",
-            "observation_conclusive": bool(match["has_heartbeat"]),
-            "source": {"nodes": nodes_source, "heartbeats": heartbeat_source},
-            "warning": heartbeat_warning or nodes_warning,
+            "observation_conclusive": conclusive,
+            "source": source,
+            "warning": warning,
         }
 
     def check_voice_chat_status(

@@ -313,3 +313,45 @@ class KumaStatusTokenTests(unittest.TestCase):
             client = MCStatusApiClient.from_environment()
         self.assertEqual(client.kuma_api_base_url, "https://hosting-minecraft.live/api")
         self.assertEqual(client.kuma_status_token, self.TOKEN)
+
+
+class IncidentSummaryTests(unittest.TestCase):
+    def page(self, **kw):
+        return {**_FakeKumaApiClient()._nodes_payload, "problems": [], "monitorCount": 6, "fullList": True, **kw}
+
+    def test_summary_is_scoped_and_fast(self):
+        client = _TokenKumaApiClient(token="test", nodes=self.page())
+        result = client.check_node_status("x21")
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(result["status"], "no_active_incident")
+        self.assertFalse(result["incident_reported"])
+        self.assertFalse(result["has_heartbeat"])
+        self.assertIsNone(result["ping"])
+        self.assertEqual(result["scope"], "current_incident_list")
+        self.assertTrue(result["observation_conclusive"])
+        self.assertFalse(client.check_node_status("hmfra1")["observation_conclusive"])
+        self.assertFalse(client.check_node_status("zzzz9999")["observation_conclusive"])
+
+    def test_incident_is_joined_by_monitor_id(self):
+        page = self.page(problems=[{"id": 1, "name": "x21.oinserver.xyz", "since": "2026-12-29 08:15:00"}])
+        client = _TokenKumaApiClient(token="test", nodes=page)
+        self.assertEqual(client.check_node_status("x21")["status"], "down")
+        self.assertTrue(client.check_node_status("x21")["incident_reported"])
+        self.assertFalse(client.check_node_status("fra9")["incident_reported"])
+        self.assertEqual(len(client.calls), 1)
+
+    def test_incomplete_or_stale_pages_are_inconclusive(self):
+        for changes in ({"fullList": False}, {"monitorCount": 7}, {"problems": [{}]}, {"problems": None},
+                        {"maintenanceList": [{}]}, {"incidents": [{}]}, {"problems": [{"id": 1, "name": "x22"}]}):
+            client = _TokenKumaApiClient(token="test", nodes=self.page(**changes))
+            self.assertFalse(client.check_node_status("x21")["observation_conclusive"])
+        client = _TokenKumaApiClient(token="test", nodes=self.page())
+        client.check_node_status("x21")
+        client._kuma_cache["status-page/nodes"] = (0, client.nodes)
+        client.error = "timeout"
+        self.assertFalse(client.check_node_status("x21")["observation_conclusive"])
+
+    def test_legacy_history_uses_the_last_entry(self):
+        client = _FakeKumaApiClient()
+        client._heartbeat_payload["heartbeatList"]["1"].append({"status": 1, "ping": 5})
+        self.assertEqual(client.check_node_status("x21")["ping"], 5)
